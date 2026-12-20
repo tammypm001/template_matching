@@ -70,4 +70,27 @@ with tempfile.TemporaryDirectory() as tmp:
     tm.open_image()
     assert tm.state["scene"].shape == scene2.shape
 
+# template picking: extract the patch and detect its dominant color
+pick_scene = cv2.cvtColor(np.full((480, 640), 70, np.uint8), cv2.COLOR_GRAY2BGR)
+cv2.circle(pick_scene, (200, 150), 12, (0, 255, 0), -1)
+assert tm.patch_origin(pick_scene, 200, 150) == (168, 118)
+assert tm.patch_origin(pick_scene, 0, 0) == (0, 0)
+patch = tm.extract_template(pick_scene, 200, 150)
+assert patch.shape == (64, 64, 3)
+assert np.array_equal(patch, pick_scene[118:182, 168:232])
+picked = tm.detect_dominant_hsv(patch)
+assert picked is not None
+lower, upper = picked
+assert lower[0] <= 60 <= upper[0], picked
+assert upper[1] >= 200, picked  # green is saturated
+small = np.zeros((32, 32, 3), np.uint8)
+assert tm.extract_template(small, 16, 16).shape == (64, 64, 3)
+red_patch = np.zeros((64, 64, 3), np.uint8)
+cv2.circle(red_patch, (32, 32), 12, (0, 0, 255), -1)
+red_range = tm.detect_dominant_hsv(red_patch)
+assert red_range is not None and red_range[1][0] <= 15, red_range
+gray_range = tm.detect_dominant_hsv(np.full((64, 64, 3), 70, np.uint8))
+assert gray_range is not None and gray_range[1][1] <= 40, gray_range
+assert tm.detect_dominant_hsv(np.zeros((64, 64, 3), np.uint8)) is None
+
 print("all tests passed")
