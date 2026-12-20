@@ -22,16 +22,26 @@ assert tm.hsv_to_bgr(60) == (0, 255, 0), tm.hsv_to_bgr(60)
 
 template = np.zeros((64, 64, 3), np.uint8)
 cv2.circle(template, (32, 32), 12, (0, 255, 0), -1)
-template_feat = tm.template_features(template, LOWER, UPPER)
-assert cv2.countNonZero(template_feat) > 0
 
 base = np.full((480, 640), 70, np.uint8)
 scene = cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
 cv2.circle(scene, (200, 150), 12, (0, 255, 0), -1)
 cv2.rectangle(scene, (400, 300), (450, 350), (0, 0, 255), -1)  # red distractor
 
-scene_feat = tm.scene_features(scene, LOWER, UPPER)
-detections = tm.detect(scene_feat, template_feat, 0.6)
+# fixed shape maps, built from the template's own dominant color
+tr = tm.detect_dominant_hsv(template)
+assert tr is not None
+template_feat = tm.template_features(template, tr[0], tr[1])
+assert cv2.countNonZero(template_feat) > 0
+shape = tm.shape_score_map(tm.scene_features(scene, tr[0], tr[1]), template_feat)
+
+
+def combined(lower, upper):
+    recall = tm.recall_score_map(tm.scene_features(scene, lower, upper), template_feat)
+    return shape * recall
+
+
+detections = tm.detect(combined(LOWER, UPPER), 0.6)
 print("detections:", detections)
 assert detections, "no detections"
 x, y, score = detections[0]
@@ -39,16 +49,24 @@ assert abs(x - (200 - 32)) <= 3 and abs(y - (150 - 32)) <= 3, (x, y)
 assert score > 0.95, score
 assert len(detections) == 1, f"false positives: {detections}"
 
-# flat green area must not produce perfect matches
+# widening the HSV range must never remove an existing match
+narrow = tm.detect(combined((50, 100, 100), (70, 255, 255)), 0.6)
+wide = tm.detect(combined((0, 0, 0), (179, 255, 255)), 0.6)
+narrow_locs = {(x, y) for x, y, _ in narrow}
+wide_locs = {(x, y) for x, y, _ in wide}
+assert narrow_locs <= wide_locs, (narrow_locs, wide_locs)
+assert (168, 118) in wide_locs
+
+# flat green area must not produce matches (the shape term rejects it)
 flat = np.zeros((480, 640, 3), np.uint8)
 cv2.rectangle(flat, (100, 100), (500, 400), (0, 255, 0), -1)
-flat_detections = tm.detect(tm.scene_features(flat, LOWER, UPPER), template_feat, 0.99)
-assert flat_detections == [], f"flat region false positives: {flat_detections}"
+flat_shape = tm.shape_score_map(tm.scene_features(flat, tr[0], tr[1]), template_feat)
+flat_recall = tm.recall_score_map(tm.scene_features(flat, LOWER, UPPER), template_feat)
+assert tm.detect(flat_shape * flat_recall, 0.99) == []
 
-# red range must not match the green circle
-red_feat = tm.template_features(template, (0, 100, 100), (10, 255, 255))
-assert cv2.countNonZero(red_feat) == 0
-assert tm.detect(scene_feat, red_feat, 0.5) == []
+# a red slider range must not match the green circle
+red_recall = tm.recall_score_map(tm.scene_features(scene, (0, 100, 100), (10, 255, 255)), template_feat)
+assert tm.detect(shape * red_recall, 0.5) == []
 
 scene2 = tm.make_scene(seed=1)
 assert scene2.shape == (480, 640, 3)
