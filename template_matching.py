@@ -32,6 +32,8 @@ An image can also be loaded at runtime with the "o" key (file dialog).
 
 Keys:
     o  open image from disk
+    x  template picker: move the 64x64 frame over the result window and
+       left-click to grab the patch and detect its color as the template
     d  toggle detection      r  clear template
     n  new synthetic scene   s  save template to template.png
     q  quit
@@ -69,7 +71,11 @@ state = {
     "scene": None,
     "synthetic": True,
     "dirty": True,
+    "redraw": True,
     "detection_on": True,
+    "detections": [],
+    "pick_mode": False,
+    "mouse": None,
 }
 
 
@@ -144,6 +150,61 @@ def make_scene(seed=None) -> np.ndarray:
     return scene
 
 
+def patch_origin(scene: np.ndarray, cx: int, cy: int):
+    """Top-left corner of a TEMPLATE_SIZE patch centered on (cx, cy), clamped
+    so the frame stays inside the image."""
+    h, w = scene.shape[:2]
+    x0 = min(max(cx - TEMPLATE_SIZE // 2, 0), max(w - TEMPLATE_SIZE, 0))
+    y0 = min(max(cy - TEMPLATE_SIZE // 2, 0), max(h - TEMPLATE_SIZE, 0))
+    return x0, y0
+
+
+def extract_template(scene: np.ndarray, cx: int, cy: int) -> np.ndarray:
+    """Extract the 64x64 patch centered on (cx, cy), zero-padded when the
+    scene is smaller than the template."""
+    x0, y0 = patch_origin(scene, cx, cy)
+    patch = scene[y0:y0 + TEMPLATE_SIZE, x0:x0 + TEMPLATE_SIZE]
+    pad_h = TEMPLATE_SIZE - patch.shape[0]
+    pad_w = TEMPLATE_SIZE - patch.shape[1]
+    if pad_h > 0 or pad_w > 0:
+        patch = cv2.copyMakeBorder(patch, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    return patch
+
+
+def detect_dominant_hsv(patch: np.ndarray):
+    """Estimate the dominant color of a patch as an HSV range for the sliders.
+
+    Returns (lower, upper), or None when the patch has no usable color.
+    """
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    h, s, v = cv2.split(hsv)
+    color = (s >= 100) & (v >= 100)
+    if not color.any():
+        color = v > 0
+    if not color.any():
+        return None
+    hist = np.bincount(h[color].ravel(), minlength=180).astype(np.float32)
+    extended = np.concatenate([hist[-4:], hist, hist[:4]])
+    smooth = np.convolve(extended, np.ones(9, dtype=np.float32) / 9, mode="valid")
+    dominant = int(np.argmax(smooth))
+    dist = np.abs(h.astype(np.int16) - dominant)
+    dist = np.minimum(dist, 180 - dist)
+    selected = color & (dist <= 15)
+    if not selected.any():
+        selected = color
+    lower = (
+        max(0, dominant - 10),
+        max(0, int(np.percentile(s[selected], 5)) - 20),
+        max(0, int(np.percentile(v[selected], 5)) - 20),
+    )
+    upper = (
+        min(179, dominant + 10),
+        min(255, int(np.percentile(s[selected], 95)) + 20),
+        min(255, int(np.percentile(v[selected], 95)) + 20),
+    )
+    return lower, upper
+
+
 def on_trackbar(_value):
     state["dirty"] = True
 
@@ -195,6 +256,36 @@ TRACKBAR_SPECS = [
 ]
 
 
+def on_result_mouse(event, x, y, flags, _param):
+    if event == cv2.EVENT_MOUSEMOVE:
+        state["mouse"] = (x, y)
+        if state["pick_mode"]:
+            state["redraw"] = True
+    elif event == cv2.EVENT_LBUTTONDOWN and state["pick_mode"]:
+        pick_template_at(x, y)
+
+
+def pick_template_at(x: int, y: int):
+    """Grab the patch under the cursor as the new template and set the HSV
+    sliders to its detected dominant color."""
+    scene = state["scene"]
+    if scene is None:
+        return
+    patch = extract_template(scene, x, y)
+    hsv_range = detect_dominant_hsv(patch)
+    state["template"] = patch
+    if hsv_range is not None:
+        lower, upper = hsv_range
+        for name, value in zip((TB_H_MIN, TB_S_MIN, TB_V_MIN), lower):
+            cv2.setTrackbarPos(name, W_CONTROL, int(value))
+        for name, value in zip((TB_H_MAX, TB_S_MAX, TB_V_MAX), upper):
+            cv2.setTrackbarPos(name, W_CONTROL, int(value))
+    state["pick_mode"] = False
+    state["dirty"] = True
+    state["redraw"] = True
+    print("template picked from the result window; HSV sliders set to the detected color")
+
+
 def setup_windows():
     cv2.namedWindow(W_CONTROL)
     cv2.namedWindow(W_TEMPLATE)
@@ -204,6 +295,19 @@ def setup_windows():
     # highgui does not grow the window to fit all trackbars; size it explicitly
     cv2.resizeWindow(W_CONTROL, 340, 60 * len(TRACKBAR_SPECS) + 40)
     cv2.setMouseCallback(W_TEMPLATE, on_mouse)
+    cv2.setMouseCallback(W_RESULT, on_result_mouse)
+
+
+def compute_detections():
+    state["detections"] = []
+    scene = state["scene"]
+    if scene is None or not state["detection_on"]:
+        return
+    lower, upper = hsv_range_from_trackbars()
+    template_feat = template_features(state["template"], lower, upper)
+    scene_feat = scene_features(scene, lower, upper)
+    score_thresh = cv2.getTrackbarPos(TB_SCORE, W_CONTROL) / 100.0
+    state["detections"] = detect(scene_feat, template_feat, score_thresh)
 
 
 def update_views():
@@ -219,17 +323,17 @@ def update_views():
     if scene is None:
         return
     output = scene.copy()
-    if state["detection_on"]:
-        lower, upper = hsv_range_from_trackbars()
-        template_feat = template_features(template, lower, upper)
-        scene_feat = scene_features(scene, lower, upper)
-        score_thresh = cv2.getTrackbarPos(TB_SCORE, W_CONTROL) / 100.0
-        for x, y, score in detect(scene_feat, template_feat, score_thresh):
-            cv2.rectangle(output, (x, y), (x + TEMPLATE_SIZE, y + TEMPLATE_SIZE), (0, 255, 255), 2)
-            cv2.putText(
-                output, f"{score:.2f}", (x, max(15, y - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1,
-            )
+    for x, y, score in state["detections"]:
+        cv2.rectangle(output, (x, y), (x + TEMPLATE_SIZE, y + TEMPLATE_SIZE), (0, 255, 255), 2)
+        cv2.putText(
+            output, f"{score:.2f}", (x, max(15, y - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1,
+        )
+    if state["pick_mode"] and state["mouse"] is not None:
+        cx, cy = state["mouse"]
+        x0, y0 = patch_origin(scene, cx, cy)
+        cv2.rectangle(output, (x0, y0), (x0 + TEMPLATE_SIZE, y0 + TEMPLATE_SIZE), (0, 255, 255), 1)
+        cv2.drawMarker(output, (cx, cy), (0, 255, 255), cv2.MARKER_CROSS, 12, 1)
     cv2.imshow(W_RESULT, output)
 
 
@@ -300,13 +404,27 @@ def main():
     print(__doc__)
     while True:
         if state["dirty"]:
-            update_views()
+            compute_detections()
             state["dirty"] = False
+            state["redraw"] = True
+        if state["pick_mode"]:
+            state["redraw"] = True
+        if state["redraw"]:
+            update_views()
+            state["redraw"] = False
         key = cv2.waitKey(30) & 0xFF
         if key in (27, ord("q")):
             break
         elif key == ord("o"):
             open_image()
+        elif key == ord("x"):
+            state["pick_mode"] = not state["pick_mode"]
+            if state["pick_mode"] and state["mouse"] is None and state["scene"] is not None:
+                h, w = state["scene"].shape[:2]
+                state["mouse"] = (w // 2, h // 2)
+            state["redraw"] = True
+            if state["pick_mode"]:
+                print("pick mode: move the 64x64 frame over the result window and left-click to grab it")
         elif key == ord("d"):
             state["detection_on"] = not state["detection_on"]
             state["dirty"] = True
