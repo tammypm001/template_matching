@@ -28,7 +28,10 @@ Controls:
     brush                      brush radius in pixels
     score %                    minimum match score to report a detection
 
+An image can also be loaded at runtime with the "o" key (file dialog).
+
 Keys:
+    o  open image from disk
     d  toggle detection      r  clear template
     n  new synthetic scene   s  save template to template.png
     q  quit
@@ -230,6 +233,49 @@ def update_views():
     cv2.imshow(W_RESULT, output)
 
 
+def pick_image_path():
+    """Open a file dialog and return the chosen path, or None if unavailable/cancelled."""
+    root = None
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askopenfilename(
+            title="Open image",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        return path or None
+    except Exception as exc:
+        print(f"image file dialog unavailable ({exc}); pass an image path on the command line instead")
+        return None
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
+def open_image():
+    path = pick_image_path()
+    if not path:
+        return
+    scene = cv2.imread(path)
+    if scene is None:
+        print(f"could not read {path!r}")
+        return
+    state["scene"] = scene
+    state["synthetic"] = False
+    state["dirty"] = True
+    print(f"loaded {path}")
+
+
 def load_initial_template():
     if TEMPLATE_FILE.exists():
         template = cv2.imread(str(TEMPLATE_FILE))
@@ -259,6 +305,8 @@ def main():
         key = cv2.waitKey(30) & 0xFF
         if key in (27, ord("q")):
             break
+        elif key == ord("o"):
+            open_image()
         elif key == ord("d"):
             state["detection_on"] = not state["detection_on"]
             state["dirty"] = True

@@ -5,6 +5,7 @@ Run from the repository root:
 """
 
 import importlib.util
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -51,4 +52,22 @@ assert tm.detect(scene_feat, red_feat, 0.5) == []
 
 scene2 = tm.make_scene(seed=1)
 assert scene2.shape == (480, 640, 3)
+
+# open_image loads the chosen file into the scene state (file dialog stubbed out)
+with tempfile.TemporaryDirectory() as tmp:
+    img_path = Path(tmp) / "img.png"
+    cv2.imwrite(str(img_path), scene2)
+    tm.pick_image_path = lambda: str(img_path)
+    tm.open_image()
+    assert tm.state["scene"].shape == scene2.shape
+    assert tm.state["synthetic"] is False
+
+    tm.pick_image_path = lambda: None  # cancelled dialog: no change, no error
+    tm.open_image()
+    assert tm.state["scene"].shape == scene2.shape
+
+    tm.pick_image_path = lambda: str(Path(tmp) / "missing.png")  # unreadable file
+    tm.open_image()
+    assert tm.state["scene"].shape == scene2.shape
+
 print("all tests passed")
