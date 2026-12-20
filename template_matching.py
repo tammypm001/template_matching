@@ -12,12 +12,14 @@ Usage:
 
 With no argument a synthetic scene is generated (press "n" for a new one).
 
-How it works: the HSV range turns both the scene and the drawn template
-into single-channel "target color" maps; the template map is additionally
-limited to drawn (non-black) pixels. Template matching (TM_CCOEFF_NORMED)
-then finds where the colored region in the scene has the drawn shape.
-Defaults target green (hue 60); draw with the brush hue and adjust the
-HSV sliders to whatever color you want to detect.
+How it works: the template's own dominant color defines a fixed color map
+for the template (limited to drawn, non-black pixels) and the scene, and
+TM_CCOEFF_NORMED scores shape agreement between them. The HSV sliders only
+gate a color-recall term: the fraction of template shape pixels whose scene
+counterparts fall inside the current range. That term never decreases when
+the range is widened, so widening can only add matches, never remove them.
+The final score is shape * recall. Defaults target green (hue 60); draw
+with the brush hue and adjust the HSV sliders to whatever color to detect.
 
 Controls:
     Left mouse button (drag)   draw on the 64x64 template
@@ -49,7 +51,6 @@ import numpy as np
 
 TEMPLATE_SIZE = 64
 CANVAS_SCALE = 4
-MAX_DETECTIONS = 50
 TEMPLATE_FILE = Path("template.png")
 
 W_TEMPLATE = "template"
@@ -76,6 +77,9 @@ state = {
     "detections": [],
     "pick_mode": False,
     "mouse": None,
+    "template_dirty": True,
+    "template_range": None,
+    "template_feat": None,
 }
 
 
@@ -108,26 +112,35 @@ def scene_features(scene: np.ndarray, lower, upper) -> np.ndarray:
     return cv2.inRange(hsv, lo, hi)
 
 
-def detect(scene_feat: np.ndarray, template_feat: np.ndarray, score_thresh: float):
-    """Return [(x, y, score), ...] locations of the template in the scene."""
-    if cv2.countNonZero(template_feat) == 0:
-        return []
-    if scene_feat.shape[0] < template_feat.shape[0] or scene_feat.shape[1] < template_feat.shape[1]:
-        return []
+def shape_score_map(scene_feat: np.ndarray, template_feat: np.ndarray) -> np.ndarray:
+    """Shape agreement in [0, 1] between the scene color map and the template
+    shape. Independent of the HSV sliders."""
     result = cv2.matchTemplate(
         scene_feat.astype(np.float32),
         template_feat.astype(np.float32),
         cv2.TM_CCOEFF_NORMED,
     )
-    result = np.nan_to_num(result, nan=0.0)
-    ys, xs = np.nonzero(result >= score_thresh)
-    scores = result[ys, xs]
+    return np.clip(np.nan_to_num(result, nan=0.0), 0.0, 1.0)
+
+
+def recall_score_map(scene_feat: np.ndarray, template_feat: np.ndarray) -> np.ndarray:
+    """Fraction of template shape pixels whose scene color is accepted by the
+    current HSV range. Non-decreasing as the range is widened."""
+    t = (template_feat > 0).astype(np.float32)
+    count = float(t.sum())
+    matched = cv2.matchTemplate(scene_feat.astype(np.float32), t, cv2.TM_CCORR)
+    return np.clip(matched / count, 0.0, 1.0)
+
+
+def detect(score_map: np.ndarray, score_thresh: float):
+    """Return [(x, y, score), ...] above the threshold, with non-max suppression."""
+    score_map = np.nan_to_num(score_map, nan=0.0)
+    ys, xs = np.nonzero(score_map >= score_thresh)
+    scores = score_map[ys, xs]
     order = np.argsort(scores)[::-1]
     kept: list[tuple[int, int, float]] = []
     radius_sq = (TEMPLATE_SIZE // 2) ** 2
     for i in order:
-        if len(kept) >= MAX_DETECTIONS:
-            break
         x, y = int(xs[i]), int(ys[i])
         if all((x - kx) ** 2 + (y - ky) ** 2 > radius_sq for kx, ky, _ in kept):
             kept.append((x, y, float(scores[i])))
@@ -233,6 +246,7 @@ def draw_at(x: int, y: int, erase: bool):
         hue = cv2.getTrackbarPos(TB_HUE, W_CONTROL)
         color = hsv_to_bgr(hue)
     cv2.circle(state["template"], (x, y), brush, color, thickness=-1)
+    state["template_dirty"] = True
     state["dirty"] = True
 
 
@@ -281,6 +295,7 @@ def pick_template_at(x: int, y: int):
         for name, value in zip((TB_H_MAX, TB_S_MAX, TB_V_MAX), upper):
             cv2.setTrackbarPos(name, W_CONTROL, int(value))
     state["pick_mode"] = False
+    state["template_dirty"] = True
     state["dirty"] = True
     state["redraw"] = True
     print("template picked from the result window; HSV sliders set to the detected color")
@@ -301,13 +316,30 @@ def setup_windows():
 def compute_detections():
     state["detections"] = []
     scene = state["scene"]
+    template = state["template"]
     if scene is None or not state["detection_on"]:
         return
+    if scene.shape[0] < TEMPLATE_SIZE or scene.shape[1] < TEMPLATE_SIZE:
+        return
+    if state["template_dirty"]:
+        template_range = detect_dominant_hsv(template)
+        state["template_range"] = template_range
+        if template_range is None:
+            state["template_feat"] = np.zeros((TEMPLATE_SIZE, TEMPLATE_SIZE), dtype=np.uint8)
+        else:
+            state["template_feat"] = template_features(template, template_range[0], template_range[1])
+        state["template_dirty"] = False
+    template_feat = state["template_feat"]
+    if template_feat is None or cv2.countNonZero(template_feat) == 0:
+        return
+    template_range = state["template_range"]
+    scene_shape_feat = scene_features(scene, template_range[0], template_range[1])
+    shape = shape_score_map(scene_shape_feat, template_feat)
     lower, upper = hsv_range_from_trackbars()
-    template_feat = template_features(state["template"], lower, upper)
-    scene_feat = scene_features(scene, lower, upper)
+    scene_color_feat = scene_features(scene, lower, upper)
+    recall = recall_score_map(scene_color_feat, template_feat)
     score_thresh = cv2.getTrackbarPos(TB_SCORE, W_CONTROL) / 100.0
-    state["detections"] = detect(scene_feat, template_feat, score_thresh)
+    state["detections"] = detect(shape * recall, score_thresh)
 
 
 def update_views():
@@ -430,6 +462,7 @@ def main():
             state["dirty"] = True
         elif key == ord("r"):
             state["template"] = np.zeros((TEMPLATE_SIZE, TEMPLATE_SIZE, 3), dtype=np.uint8)
+            state["template_dirty"] = True
             state["dirty"] = True
         elif key == ord("n") and state["synthetic"]:
             state["scene"] = make_scene()
