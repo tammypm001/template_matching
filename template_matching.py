@@ -179,19 +179,27 @@ def on_mouse(event, x, y, flags, _param):
         draw_at(x // CANVAS_SCALE, y // CANVAS_SCALE, erase=True)
 
 
+TRACKBAR_SPECS = [
+    (TB_H_MIN, 45, 179),
+    (TB_H_MAX, 75, 179),
+    (TB_S_MIN, 100, 255),
+    (TB_S_MAX, 255, 255),
+    (TB_V_MIN, 100, 255),
+    (TB_V_MAX, 255, 255),
+    (TB_HUE, 60, 179),
+    (TB_BRUSH, 3, 16),
+    (TB_SCORE, 60, 100),
+]
+
+
 def setup_windows():
     cv2.namedWindow(W_CONTROL)
     cv2.namedWindow(W_TEMPLATE)
     cv2.namedWindow(W_RESULT, cv2.WINDOW_NORMAL)
-    cv2.createTrackbar(TB_H_MIN, W_CONTROL, 45, 179, on_trackbar)
-    cv2.createTrackbar(TB_H_MAX, W_CONTROL, 75, 179, on_trackbar)
-    cv2.createTrackbar(TB_S_MIN, W_CONTROL, 100, 255, on_trackbar)
-    cv2.createTrackbar(TB_S_MAX, W_CONTROL, 255, 255, on_trackbar)
-    cv2.createTrackbar(TB_V_MIN, W_CONTROL, 100, 255, on_trackbar)
-    cv2.createTrackbar(TB_V_MAX, W_CONTROL, 255, 255, on_trackbar)
-    cv2.createTrackbar(TB_HUE, W_CONTROL, 60, 179, on_trackbar)
-    cv2.createTrackbar(TB_BRUSH, W_CONTROL, 3, 16, on_trackbar)
-    cv2.createTrackbar(TB_SCORE, W_CONTROL, 60, 100, on_trackbar)
+    for name, value, count in TRACKBAR_SPECS:
+        cv2.createTrackbar(name, W_CONTROL, value, count, on_trackbar)
+    # highgui does not grow the window to fit all trackbars; size it explicitly
+    cv2.resizeWindow(W_CONTROL, 340, 60 * len(TRACKBAR_SPECS) + 40)
     cv2.setMouseCallback(W_TEMPLATE, on_mouse)
 
 
